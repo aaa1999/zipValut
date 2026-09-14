@@ -1,0 +1,256 @@
+"""核心引擎测试：压缩/分卷/加密/解压/取消/异常路径。"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import threading
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from app.core.archiver import VOLUME_SIZE, Cancelled, compress_folder
+from app.core.errors import ArchiveError
+from app.core.extractor import extract_archive, inspect_archive, resolve_volumes
+
+MB = 1024 * 1024
+
+
+# ---------------------------------------------------------------- helpers
+def make_tree(root: Path, spec: dict, prefix='data') -> Path:
+    """按 {相对路径: 内容(bytes)} 建目录树，返回其中的文件夹路径。"""
+    folder = root / prefix
+    for rel, content in spec.items():
+        p = folder / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+    return folder
+
+
+def tree_digest(root: Path) -> dict:
+    out = {}
+    for cur, dirs, files in os.walk(root):
+        dirs.sort()
+        for f in sorted(files):
+            fp = Path(cur) / f
+            out[str(fp.relative_to(root))] = fp.read_bytes()
+    return out
+
+
+@pytest.fixture()
+def workdir(tmp_path):
+    return tmp_path
+
+
+# ---------------------------------------------------------------- 压缩基础
+def test_small_folder_single_zip(workdir):
+    src = make_tree(workdir, {'a.txt': b'hello', 'sub/b.txt': b'world' * 100})
+    res = compress_folder(src)
+    assert len(res.volumes) == 1
+    out = res.volumes[0]
+    assert out.parent == src.parent            # 同级目录
+    assert out.name == 'data.zip'
+    assert out.stat().st_size == res.compressed_bytes
+
+
+def test_empty_dir_preserved(workdir):
+    src = make_tree(workdir, {'a.txt': b'x'})
+    (src / 'empty1').mkdir()
+    (src / 'deep' / 'empty2').mkdir(parents=True)
+    compress_folder(src)
+    tops = extract_archive(src.parent / 'data.zip')
+    extracted = tops[0]
+    assert (extracted / 'empty1').is_dir()
+    assert (extracted / 'deep' / 'empty2').is_dir()
+
+
+def test_unique_output_name(workdir):
+    src = make_tree(workdir, {'a.txt': b'hello'})
+    compress_folder(src)
+    res2 = compress_folder(src)
+    assert res2.volumes[0].name == 'data 2.zip'
+
+
+def test_mtime_preserved(workdir):
+    src = make_tree(workdir, {'a.txt': b'hello'})
+    os.utime(src / 'a.txt', (1600000000, 1600000000))
+    compress_folder(src)
+    tops = extract_archive(src.parent / 'data.zip')
+    st = (tops[0] / 'a.txt').stat()
+    assert abs(st.st_mtime - 1600000000) < 4
+
+
+# ---------------------------------------------------------------- 加密
+def test_encrypted_roundtrip(workdir):
+    blob = os.urandom(5000)
+    src = make_tree(workdir, {'a.txt': b'secret', 'sub/b.bin': blob})
+    compress_folder(src, password='pw-测试123')
+    # 无密码解压应报错，且提示需要密码
+    with pytest.raises(ArchiveError, match='密码'):
+        extract_archive(src.parent / 'data.zip')
+    tops = extract_archive(src.parent / 'data.zip', password='pw-测试123')
+    assert (tops[0] / 'a.txt').read_bytes() == b'secret'
+    assert (tops[0] / 'sub' / 'b.bin').read_bytes() == blob
+
+
+def test_wrong_password(workdir):
+    src = make_tree(workdir, {'a.txt': b'secret' * 1000})
+    compress_folder(src, password='right')
+    with pytest.raises(ArchiveError, match='密码错误'):
+        extract_archive(src.parent / 'data.zip', password='wrong')
+
+
+def test_encrypted_flag_in_inspect(workdir):
+    src = make_tree(workdir, {'a.txt': b'x' * 100})
+    compress_folder(src, password='p')
+    info = inspect_archive(src.parent / 'data.zip')
+    assert info['encrypted'] is True
+    assert info['file_count'] == 1
+
+
+# ---------------------------------------------------------------- 分卷
+def test_split_over_40mb(workdir):
+    blob1 = os.urandom(21 * MB)
+    blob2 = os.urandom(21 * MB)
+    src = make_tree(workdir, {'blob1.bin': blob1, 'blob2.bin': blob2})
+    res = compress_folder(src)
+    assert len(res.volumes) >= 2
+    names = [v.name for v in res.volumes]
+    assert names[0] == 'data.zip.001'
+    assert names[1] == 'data.zip.002'
+    assert all(v.stat().st_size <= VOLUME_SIZE for v in res.volumes)
+    # 各卷按序拼接应为合法 zip，且能被标准库读取（第三方兼容）
+    concat = workdir / 'concat.zip'
+    with open(concat, 'wb') as out:
+        for v in res.volumes:
+            out.write(v.read_bytes())
+    with zipfile.ZipFile(concat) as zf:
+        assert len(zf.namelist()) == 3  # 根目录条目 + 2 个文件
+        assert zf.read('data/blob1.bin') == blob1
+    # 从第一卷解压
+    tops = extract_archive(res.volumes[0])
+    assert tree_digest(tops[0]) == tree_digest(src)
+    # 从最后一卷也能解压（自动定位第一卷）
+    tops2 = extract_archive(res.volumes[-1])
+    assert (tops2[0] / 'blob2.bin').read_bytes() == blob2
+
+
+def test_compressible_over_40mb_collapses_to_single(workdir):
+    src = make_tree(workdir, {'zeros.bin': b'\x00' * (45 * MB)})
+    res = compress_folder(src)
+    assert len(res.volumes) == 1
+    assert res.volumes[0].name == 'data.zip'
+    assert res.volumes[0].stat().st_size < VOLUME_SIZE
+    tops = extract_archive(res.volumes[0])
+    assert (tops[0] / 'zeros.bin').stat().st_size == 45 * MB
+
+
+def test_boundary_40mb_not_split(workdir):
+    src = make_tree(workdir, {'b.bin': os.urandom(40 * MB)})  # 恰好 40MB，不超过
+    res = compress_folder(src)
+    assert len(res.volumes) == 1
+    assert res.volumes[0].name == 'data.zip'
+
+
+def test_split_naming_avoids_conflict(workdir):
+    src = make_tree(workdir, {'b.bin': os.urandom(45 * MB)})
+    res1 = compress_folder(src)
+    assert res1.volumes[0].name == 'data.zip.001'
+    res2 = compress_folder(src)
+    assert res2.volumes[0].name == 'data 2.zip.001'
+
+
+def test_split_with_encryption(workdir):
+    blob = os.urandom(45 * MB)
+    src = make_tree(workdir, {'b.bin': blob})
+    res = compress_folder(src, password='topsecret')
+    assert len(res.volumes) >= 2
+    with pytest.raises(ArchiveError, match='密码'):
+        extract_archive(res.volumes[0])
+    tops = extract_archive(res.volumes[0], password='topsecret')
+    assert (tops[0] / 'b.bin').read_bytes() == blob
+
+
+# ---------------------------------------------------------------- 解压行为
+def test_extract_does_not_overwrite(workdir):
+    src = make_tree(workdir, {'a.txt': b'NEW'})
+    compress_folder(src)
+    zip_path = src.parent / 'data.zip'
+    # 压缩后源文件夹仍留在同级（真实场景），再补一个不在压缩包里的文件
+    (src / 'old.txt').write_bytes(b'OLD')
+    tops = extract_archive(zip_path)
+    assert tops[0].name == 'data 2'          # 自动改名，不覆盖已有 data
+    assert (src / 'old.txt').read_bytes() == b'OLD'
+    assert (src / 'a.txt').read_bytes() == b'NEW'
+    assert (tops[0] / 'a.txt').read_bytes() == b'NEW'
+
+
+def test_extract_foreign_zip_without_root(workdir):
+    z = workdir / 'plain.zip'
+    with zipfile.ZipFile(z, 'w') as zf:
+        zf.writestr('loose1.txt', b'1')
+        zf.writestr('inner/loose2.txt', b'2')
+    tops = extract_archive(z)
+    assert sorted(p.name for p in tops) == ['inner', 'loose1.txt']
+    assert (workdir / 'loose1.txt').read_bytes() == b'1'
+
+
+def test_reject_path_traversal(workdir):
+    z = workdir / 'evil.zip'
+    with zipfile.ZipFile(z, 'w') as zf:
+        zf.writestr('../evil.txt', b'x')
+    with pytest.raises(ArchiveError, match='非法路径'):
+        extract_archive(z)
+
+
+def test_foreign_z01_rejected(workdir):
+    f = workdir / 'arch.z01'
+    f.write_bytes(b'PK')
+    with pytest.raises(ArchiveError, match='.z01'):
+        extract_archive(f)
+
+
+def test_resolve_volumes_gap_detected(workdir):
+    for n in ('a.zip.001', 'a.zip.003'):
+        (workdir / n).write_bytes(b'x')
+    with pytest.raises(ArchiveError, match='不连续'):
+        resolve_volumes(workdir / 'a.zip.003')
+
+
+# ---------------------------------------------------------------- 取消与清理
+def test_cancel_compress_cleans_up(workdir):
+    src = make_tree(workdir, {'big.bin': os.urandom(45 * MB)})
+    cancel = threading.Event()
+
+    def prog(label, done, total):
+        if done > 5 * MB:
+            cancel.set()
+
+    with pytest.raises(Cancelled):
+        compress_folder(src, progress=prog, cancel=cancel)
+    assert list(src.parent.glob('data.zip*')) == []
+
+
+def test_cancel_extract_cleans_up(workdir):
+    src = make_tree(workdir, {'a.txt': b'hello', 'sub/b.txt': b'world'})
+    compress_folder(src)
+    zip_path = src.parent / 'data.zip'
+    shutil.rmtree(src)
+    cancel = threading.Event()
+    cancel.set()  # 立即取消
+    with pytest.raises(Cancelled):
+        extract_archive(zip_path, cancel=cancel)
+    assert not (src.parent / 'data').exists()
+
+
+# ---------------------------------------------------------------- 第三方兼容（可选）
+def test_unzip_cli_compatible(workdir):
+    unzip = shutil.which('unzip')
+    if not unzip:
+        pytest.skip('系统无 unzip 命令')
+    src = make_tree(workdir, {'a.txt': b'hello zip', 'sub/b.txt': b'world'})
+    res = compress_folder(src)
+    proc = subprocess.run([unzip, '-t', str(res.volumes[0])],
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
