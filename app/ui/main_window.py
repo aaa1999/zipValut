@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QTabWidget, QVBoxLayout, QWidget,
 )
 
-from app.core.archiver import VOLUME_SIZE, compress_folder
+from app.core.archiver import VOLUME_SIZE, compress_files, compress_folder
 from app.core.errors import ArchiveError, Cancelled
 from app.core.extractor import extract_archive, inspect_archive
 from app.core.fsutil import human_size
@@ -246,6 +246,8 @@ class PageBase(QWidget):
 
 class CompressPage(PageBase):
     def __init__(self, window: 'MainWindow'):
+        self._items: list = []       # 待压缩对象：[文件夹] / [文件] / [多个文件]
+        self._setting_text = False
         self._scan_timer = None
         self._scan_gen = 0
         super().__init__(window)
@@ -255,7 +257,7 @@ class CompressPage(PageBase):
         self._scan_timer.timeout.connect(self._run_scan)
 
     def path_placeholder(self) -> str:
-        return '选择要压缩的文件夹…'
+        return '选择要压缩的文件夹或文件（可直接输入路径）…'
 
     def action_title(self) -> str:
         return '开始压缩'
@@ -314,40 +316,66 @@ class CompressPage(PageBase):
             self.pw_hint.setText('')
         self._update_action_enabled()
 
-    # -- 扫描文件夹信息 ------------------------------------------------
-    def on_path_changed(self) -> None:
+    # -- 扫描/信息栏 ---------------------------------------------------
+    def _set_items(self, items) -> None:
+        self._items = list(items)
+        self._setting_text = True
+        if len(items) == 1:
+            self.path_edit.setText(str(items[0]))
+        elif items:
+            self.path_edit.setText('已选择 {} 个文件：{}'.format(
+                len(items), '、'.join(p.name for p in items)))
+        self._setting_text = False
+        self._refresh_info()
+
+    def _refresh_info(self) -> None:
         self._update_action_enabled()
         self._scan_gen += 1
         self.info_label.setText('')
         if self._scan_timer is not None:
             self._scan_timer.stop()
-            if Path(self.path_edit.text()).is_dir():
-                self.info_label.setText('正在统计文件夹大小…')
+            if self._items:
+                self.info_label.setText('正在统计大小…')
                 self._scan_timer.start()
+
+    def on_path_changed(self) -> None:
+        if self._setting_text:
+            return
+        text = self.path_edit.text().strip()
+        p = Path(text).expanduser() if text else None
+        self._items = [p] if p is not None and (p.is_dir() or p.is_file()) else []
+        self._refresh_info()
 
     def _run_scan(self) -> None:
         from app.core.fsutil import scan_folder
-        src = Path(self.path_edit.text()).expanduser()
+        items = list(self._items)
         gen = self._scan_gen
 
         def job(progress=None, cancel=None):
-            files, dirs, total = scan_folder(src)
-            return len(files), total
+            if len(items) == 1 and items[0].is_dir():
+                files, dirs, total = scan_folder(items[0])
+                return len(files), total
+            return len(items), sum(p.stat().st_size for p in items)
 
         def on_ok(stats):
             if gen != self._scan_gen:
                 return
             n, total = stats
-            if total > VOLUME_SIZE:
-                txt = '共 {} 个文件 · {}，超过 40MB，将分卷压缩（每卷 ≤ 40MB）'.format(n, human_size(total))
+            suffix = ('，超过 40MB，将分卷压缩（每卷 ≤ 40MB）'
+                      if total > VOLUME_SIZE else '，将输出单个 zip')
+            size_txt = '{}{}'.format(human_size(total), suffix)
+            if len(items) == 1 and items[0].is_dir():
+                txt = '文件夹：共 {} 个文件 · {}'.format(n, size_txt)
+            elif len(items) == 1:
+                txt = '文件：{}（{}）'.format(items[0].name, size_txt)
             else:
-                txt = '共 {} 个文件 · {}，将输出单个 zip'.format(n, human_size(total))
+                txt = '{} 个文件 · {}'.format(n, size_txt)
             self.info_label.setText(txt)
 
         def on_fail(err):
             if gen != self._scan_gen:
                 return
-            self.info_label.setText('无法读取该文件夹：{}'.format(err))
+            self.info_label.setText('无法读取：{}'.format(err))
 
         w = Worker(job, self)
         w.succeeded.connect(on_ok)
@@ -356,15 +384,30 @@ class CompressPage(PageBase):
         self._scan_worker = w  # 防止被 GC
 
     def on_browse(self) -> None:
-        d = QFileDialog.getExistingDirectory(self, '选择要压缩的文件夹',
-                                             os.path.expanduser('~'))
-        if d:
-            self.path_edit.setText(d)
+        from PySide6.QtGui import QCursor
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        act_dir = menu.addAction('选择文件夹…')
+        act_files = menu.addAction('选择文件（可多选）…')
+        btn = self.sender()
+        pos = (btn.mapToGlobal(btn.rect().bottomLeft())
+               if btn is not None else QCursor.pos())
+        chosen = menu.exec(pos)
+        if chosen == act_dir:
+            d = QFileDialog.getExistingDirectory(self, '选择要压缩的文件夹',
+                                                 os.path.expanduser('~'))
+            if d:
+                self._set_items([Path(d)])
+        elif chosen == act_files:
+            fs, _ = QFileDialog.getOpenFileNames(
+                self, '选择要压缩的文件（可多选）',
+                os.path.expanduser('~'), '所有文件 (*)')
+            if fs:
+                self._set_items([Path(x) for x in fs])
 
     def validate(self):
-        src = Path(self.path_edit.text()).expanduser()
-        if not src.is_dir():
-            return False, '请先选择一个有效的文件夹。'
+        if not self._items:
+            return False, '请先选择要压缩的文件夹或文件。'
         if self.enc_check.isChecked():
             p1, p2 = self.pw_edit.text(), self.pw2_edit.text()
             if not p1:
@@ -374,9 +417,12 @@ class CompressPage(PageBase):
         return True, ''
 
     def start_job(self, progress, cancel):
-        src = Path(self.path_edit.text()).expanduser()
         pw = self.pw_edit.text() if self.enc_check.isChecked() else None
-        return compress_folder(src, password=pw, progress=progress, cancel=cancel)
+        if len(self._items) == 1 and self._items[0].is_dir():
+            return compress_folder(self._items[0], password=pw,
+                                   progress=progress, cancel=cancel)
+        return compress_files(self._items, password=pw,
+                              progress=progress, cancel=cancel)
 
     def show_result(self, res) -> None:
         self._reveal_dir = res.volumes[0].parent
@@ -517,7 +563,7 @@ class MainWindow(QMainWindow):
         hlay.setContentsMargins(24, 18, 24, 14)
         title = QLabel(APP_NAME)
         title.setObjectName('appTitle')
-        subtitle = QLabel('文件夹 zip 压缩 · AES-256 加密（可选） · 超过 40MB 自动分卷')
+        subtitle = QLabel('文件夹 / 文件 zip 压缩 · AES-256 加密（可选） · 超过 40MB 自动分卷')
         subtitle.setObjectName('appSubtitle')
         hlay.addWidget(title)
         hlay.addWidget(subtitle)

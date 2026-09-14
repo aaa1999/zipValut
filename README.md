@@ -1,9 +1,9 @@
 # ZipVault — 跨平台文件夹压缩 / 解压工具
 
-带图形界面的跨平台（macOS / Windows）文件夹压缩工具：
+带图形界面的跨平台（macOS / Windows）文件夹/文件压缩工具：
 
-- 选择一个文件夹，压缩为 **zip**（deflate），输出到该文件夹的**同级目录**；
-- **可选 AES-256 加密**（WinZip AES 规范，7-Zip / WinRAR / BetterZip 可直接打开）；
+- 选择一个**文件夹**、**单个文件**或**多个文件**，压缩为 **zip**（deflate），
+  输出到它们的**同级目录**（单文件 `a.mp4` → `a.zip`；多文件 → `归档.zip`）；
 - 文件夹总大小 **超过 40MB 自动分卷**（`name.zip.001`、`name.zip.002`…，每卷 ≤ 40MB）；
 - 实时显示**压缩进度**（当前文件、百分比、速度），可随时取消（自动清理半成品）；
 - **解压**：选择单个 zip 或分卷中的任意一卷（推荐第一卷 `name.zip.001`），加密包输入密码，
@@ -27,11 +27,12 @@ python main.py
 
 ## 使用说明
 
-**压缩**：选择文件夹 →（可选）勾选“使用密码保护”并输入两次密码 → 开始压缩。
+**压缩**：点击「浏览…」选择文件夹或文件（文件可多选，也可直接在输入框粘贴路径）→
+（可选）勾选“使用密码保护”并输入两次密码 → 开始压缩。
 
 - ≤ 40MB：输出单个 `name.zip`；
 - \> 40MB：输出 `name.zip.001`、`name.zip.002`…；
-- 特殊情况：若文件夹超过 40MB 但压缩后总体积不超过 40MB（内容高度可压缩），
+- 特殊情况：若内容超过 40MB 但压缩后总体积不超过 40MB（高度可压缩），
   仍会收敛为单个 `name.zip`。
 
 **解压**：选择 `name.zip` 或 `name.zip.001`（选任一分卷都会自动定位整个分卷组）→
@@ -69,7 +70,7 @@ pyinstaller --windowed --name ZipVault --icon docs/screenshot.png main.py
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                       # 引擎测试（20 项，含分卷/加密/取消/穿越防护）
+pytest                       # 引擎测试（25 项，含分卷/加密/文件压缩/取消/穿越防护）
 python scripts/ui_smoke.py   # UI 离屏冒烟测试，输出截图到 docs/
 ```
 
@@ -77,7 +78,7 @@ python scripts/ui_smoke.py   # UI 离屏冒烟测试，输出截图到 docs/
 
 ```
 main.py                  启动入口
-app/core/archiver.py     压缩引擎（AES、分卷写入器、进度/取消）
+app/core/archiver.py     压缩引擎（文件夹/文件入口、AES、分卷写入器、进度/取消）
 app/core/extractor.py    解压引擎（分卷识别、密码、重名改名、清理回滚）
 app/core/fsutil.py       目录扫描、唯一命名
 app/core/errors.py       异常与回调类型

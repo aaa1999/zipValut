@@ -162,33 +162,24 @@ def _cleanup_files(paths: List[Path]) -> None:
             pass
 
 
-def compress_folder(src, password: Optional[str] = None,
-                    volume_size: int = VOLUME_SIZE,
-                    progress: Optional[ProgressFn] = None,
-                    cancel: Optional['threading.Event'] = None) -> CompressionResult:
-    """把文件夹 src 压缩到它的同级目录下。
-
-    - password 非空时使用 WinZip AES-256 加密；
-    - progress(条目名, 已处理字节, 总字节) 用于进度展示；
-    - cancel 置位后尽快停止并清理已生成的卷，抛出 Cancelled。
-    """
-    src = Path(src).expanduser()
-    if not src.is_dir():
-        raise ArchiveError('不是有效的文件夹：{}'.format(src))
+def _run_compress(dest_dir: Path, base_name: str,
+                  files: list, dirs: list, total: int,
+                  password: Optional[str], volume_size: int,
+                  progress: Optional[ProgressFn],
+                  cancel: Optional['threading.Event']) -> CompressionResult:
+    """压缩内核：把给定的 (路径, 归档名) 条目写入 dest_dir 下的分卷 zip。"""
     if password is not None and len(password) == 0:
         raise ArchiveError('密码不能为空')
 
-    files, dirs, total = scan_folder(src)
-    dest_dir = src.parent
     split = total > volume_size
 
     if split:
-        first = unique_sibling(dest_dir / (src.name + '.zip.001'))
+        first = unique_sibling(dest_dir / (base_name + '.zip.001'))
         stem = first.name[:-len('.001')]
         split_path_fn = (lambda i: dest_dir / ('{}.{:03d}'.format(stem, i + 1)))
         writer = VolumeWriter(first, split_path_fn, volume_size)
     else:
-        single = unique_sibling(dest_dir / (src.name + '.zip'))
+        single = unique_sibling(dest_dir / (base_name + '.zip'))
         writer = VolumeWriter(single, None, None)
 
     started = time.time()
@@ -234,7 +225,7 @@ def compress_folder(src, password: Optional[str] = None,
 
         # 分卷模式下若压缩后总体积没超过单卷上限，收敛为单个 name.zip
         if split and len(vols) == 1:
-            single = unique_sibling(dest_dir / (src.name + '.zip'))
+            single = unique_sibling(dest_dir / (base_name + '.zip'))
             vols[0].rename(single)
             vols = [single]
 
@@ -252,6 +243,59 @@ def compress_folder(src, password: Optional[str] = None,
         writer.close()
         _cleanup_files(writer.volumes)
         raise ArchiveError('压缩失败：{}'.format(e)) from e
+
+
+def compress_folder(src, password: Optional[str] = None,
+                    volume_size: int = VOLUME_SIZE,
+                    progress: Optional[ProgressFn] = None,
+                    cancel: Optional['threading.Event'] = None) -> CompressionResult:
+    """把文件夹 src 压缩到它的同级目录下（归档内以文件夹名为根）。
+
+    - password 非空时使用 WinZip AES-256 加密；
+    - progress(条目名, 已处理字节, 总字节) 用于进度展示；
+    - cancel 置位后尽快停止并清理已生成的卷，抛出 Cancelled。
+    """
+    src = Path(src).expanduser()
+    if not src.is_dir():
+        raise ArchiveError('不是有效的文件夹：{}'.format(src))
+    files, dirs, total = scan_folder(src)
+    return _run_compress(src.parent, src.name, files, dirs, total,
+                         password, volume_size, progress, cancel)
+
+
+def compress_files(paths, password: Optional[str] = None,
+                   volume_size: int = VOLUME_SIZE,
+                   progress: Optional[ProgressFn] = None,
+                   cancel: Optional['threading.Event'] = None) -> CompressionResult:
+    """把一个或多个文件压缩到它们的同级目录下（归档内为文件本身，无根目录）。
+
+    - 单个文件 a.mp4 -> a.zip；多个文件 -> 归档.zip；
+    - 分卷/加密/进度/取消行为与 compress_folder 一致。
+    """
+    items = [Path(p).expanduser() for p in paths]
+    if not items:
+        raise ArchiveError('未选择任何文件')
+    for p in items:
+        if not p.is_file():
+            raise ArchiveError('不是有效的文件：{}'.format(p))
+    total = sum(p.stat().st_size for p in items)
+    if len(items) == 1:
+        f = items[0]
+        return _run_compress(f.parent, f.stem, [(f, f.name)], [], total,
+                             password, volume_size, progress, cancel)
+    names = [p.name for p in items]
+    if len(set(names)) != len(names):
+        raise ArchiveError('所选文件中存在同名文件，无法一并压缩')
+    parents = {p.parent for p in items}
+    if len(parents) == 1:
+        dest_dir = parents.pop()
+    else:
+        try:
+            dest_dir = Path(os.path.commonpath([str(p.parent) for p in items]))
+        except ValueError:
+            dest_dir = items[0].parent
+    return _run_compress(dest_dir, '归档', [(p, p.name) for p in items], [], total,
+                         password, volume_size, progress, cancel)
 
 
 def _write_dir_entry(zf: 'pyzipper.AESZipFile', zi) -> None:

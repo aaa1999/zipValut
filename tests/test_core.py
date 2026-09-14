@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from app.core.archiver import VOLUME_SIZE, Cancelled, compress_folder
+from app.core.archiver import VOLUME_SIZE, Cancelled, compress_files, compress_folder
 from app.core.errors import ArchiveError
 from app.core.extractor import extract_archive, inspect_archive, resolve_volumes
 
@@ -79,6 +79,75 @@ def test_mtime_preserved(workdir):
     tops = extract_archive(src.parent / 'data.zip')
     st = (tops[0] / 'a.txt').stat()
     assert abs(st.st_mtime - 1600000000) < 4
+
+
+# ---------------------------------------------------------------- 文件压缩
+def test_compress_single_file(workdir):
+    src = workdir / 'video.mp4'
+    payload = os.urandom(1024)
+    src.write_bytes(payload)
+    os.utime(src, (1600000000, 1600000000))
+    res = compress_files([src])
+    assert res.volumes == [workdir / 'video.zip']     # 去扩展名，同级输出
+    # 源文件还在，解压应自动改名为 video 2.mp4 且不覆盖
+    tops = extract_archive(res.volumes[0])
+    assert tops == [workdir / 'video 2.mp4']
+    assert src.read_bytes() == payload
+    assert (workdir / 'video 2.mp4').read_bytes() == payload
+    assert abs((workdir / 'video 2.mp4').stat().st_mtime - 1600000000) < 4
+
+
+def test_compress_single_file_split(workdir):
+    blob = os.urandom(45 * MB)
+    src = workdir / 'big.bin'
+    src.write_bytes(blob)
+    res = compress_files([src])
+    assert [v.name for v in res.volumes] == ['big.zip.001', 'big.zip.002']
+    assert all(v.stat().st_size <= VOLUME_SIZE for v in res.volumes)
+    src.unlink()  # 移走源文件，解压应还原出原名
+    tops = extract_archive(res.volumes[0])
+    assert tops == [src]
+    assert src.read_bytes() == blob
+
+
+def test_compress_single_file_encrypted(workdir):
+    src = workdir / 'doc.pdf'
+    src.write_bytes(b'%PDF-fake')
+    res = compress_files([src], password='secret')
+    with pytest.raises(ArchiveError, match='密码'):
+        extract_archive(res.volumes[0])
+    src.unlink()
+    tops = extract_archive(res.volumes[0], password='secret')
+    assert tops[0].read_bytes() == b'%PDF-fake'
+
+
+def test_compress_multiple_files(workdir):
+    a, b = workdir / 'a.txt', workdir / 'b.log'
+    a.write_bytes(b'AAA')
+    b.write_bytes(b'BBB')
+    res = compress_files([a, b])
+    assert res.volumes == [workdir / '归档.zip']
+    a.unlink(); b.unlink()
+    tops = extract_archive(res.volumes[0])
+    assert sorted(p.name for p in tops) == ['a.txt', 'b.log']
+    assert (workdir / 'a.txt').read_bytes() == b'AAA'
+    assert (workdir / 'b.log').read_bytes() == b'BBB'
+    # 再次压缩同名归档，自动避让
+    a.write_bytes(b'AAA'); b.write_bytes(b'BBB')
+    res2 = compress_files([a, b])
+    assert res2.volumes == [workdir / '归档 2.zip']
+
+
+def test_compress_files_rejects_dir_and_dup(workdir):
+    d = workdir / 'd'
+    d.mkdir()
+    with pytest.raises(ArchiveError, match='不是有效的文件'):
+        compress_files([d])
+    (workdir / 'x').mkdir(); (workdir / 'y').mkdir()
+    (workdir / 'x' / 'a.txt').write_bytes(b'1')
+    (workdir / 'y' / 'a.txt').write_bytes(b'2')
+    with pytest.raises(ArchiveError, match='同名'):
+        compress_files([workdir / 'x' / 'a.txt', workdir / 'y' / 'a.txt'])
 
 
 # ---------------------------------------------------------------- 加密

@@ -172,8 +172,11 @@ def _unique_top_name(name: str, used: set) -> str:
     if name not in used:
         used.add(name)
         return name
+    p = Path(name)
+    # 文件插入序号到扩展名之前：video.mp4 -> video 2.mp4；无后缀（目录等）追加在末尾
     for i in range(2, 10000):
-        cand = '{} {}'.format(name, i)
+        cand = ('{} {}{}'.format(p.stem, i, p.suffix)
+                if p.suffix else '{} {}'.format(name, i))
         if cand not in used:
             used.add(cand)
             return cand
