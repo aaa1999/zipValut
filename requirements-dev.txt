@@ -1,2 +1,3 @@
 -r requirements.txt
 pytest>=7
+pillow>=10        # scripts/make_ico.py 生成 Windows 图标

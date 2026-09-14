@@ -56,17 +56,23 @@ copy /b name.zip.001+name.zip.002 full.zip   # Windows
 
 ## 打包发布（PyInstaller）
 
-在各自平台上执行：
+PyInstaller 不能跨平台打包：mac 的 app 在 mac 上构建，Windows 的 exe 需在 Windows 上构建。
+
+**Windows（一键）**：把本项目整个文件夹拷到 Windows 电脑（需已安装
+[Python 3.9+](https://www.python.org/downloads/)，安装时勾选 “Add python.exe to PATH”），
+双击 `scripts\build-windows.bat` 即可，产物为单文件 `dist\ZipVault.exe`。
+
+**手动命令**（两个平台通用思路）：
 
 ```bash
-pip install pyinstaller
-# macOS
-pyinstaller --windowed --name ZipVault main.py
-# Windows
-pyinstaller --windowed --name ZipVault --icon docs/screenshot.png main.py
+pip install pyinstaller -r requirements.txt
+# Windows：单文件 exe
+pyinstaller --noconfirm --clean --onefile --windowed --name ZipVault --icon docs/zipvault.ico main.py
+# macOS：.app 包
+pyinstaller --noconfirm --clean --windowed --name ZipVault --icon docs/zipvault.icns main.py
 ```
 
-产物在 `dist/`。
+产物在 `dist/`。图标源文件由 `scripts/make_ico.py` / `scripts/make_icns.py` 生成。
 
 ## 开发
 
