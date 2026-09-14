@@ -285,7 +285,7 @@ class CompressPage(PageBase):
 
         enc_box = QGroupBox('加密（可选）')
         lay_e = QVBoxLayout(enc_box)
-        self.enc_check = QCheckBox('使用密码保护（AES-256，WinZip 兼容）')
+        self.enc_check = QCheckBox('使用密码保护（AES 对称加密）')
         self.enc_check.toggled.connect(self._on_enc_toggled)
         self.pw_edit = QLineEdit()
         self.pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -294,6 +294,15 @@ class CompressPage(PageBase):
         self.pw2_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.pw2_edit.setPlaceholderText('确认密码')
         self.show_pw_check = QCheckBox('显示密码')
+        self.aes_combo = QComboBox()
+        self.aes_combo.addItem('AES-256（推荐）', 256)
+        self.aes_combo.addItem('AES-192', 192)
+        self.aes_combo.addItem('AES-128（更快）', 128)
+        self.aes_hint = QLabel('')
+        self.aes_hint.setObjectName('infoLabel')
+        algo_row = QHBoxLayout()
+        algo_row.addWidget(QLabel('加密算法：'))
+        algo_row.addWidget(self.aes_combo, 1)
         self.pw_hint = QLabel('')
         self.pw_hint.setObjectName('infoLabel')
         row1 = QHBoxLayout()
@@ -301,10 +310,14 @@ class CompressPage(PageBase):
         row1.addWidget(self.pw2_edit)
         row1.addWidget(self.show_pw_check)
         lay_e.addWidget(self.enc_check)
+        lay_e.addLayout(algo_row)
+        lay_e.addWidget(self.aes_hint)
         lay_e.addLayout(row1)
         lay_e.addWidget(self.pw_hint)
-        for w in (self.pw_edit, self.pw2_edit, self.show_pw_check):
+        for w in (self.pw_edit, self.pw2_edit, self.show_pw_check, self.aes_combo):
             w.setEnabled(False)
+        self.fmt_combo.currentIndexChanged.connect(self._update_algo_state)
+        self._update_algo_state()
         self.pw_edit.textChanged.connect(lambda: self._pw_state())
         self.pw2_edit.textChanged.connect(lambda: self._pw_state())
         self.show_pw_check.toggled.connect(self._toggle_show_pw)
@@ -314,12 +327,24 @@ class CompressPage(PageBase):
         return container
 
     def _on_enc_toggled(self, on: bool) -> None:
+        self._update_algo_state()
         for w in (self.pw_edit, self.pw2_edit, self.show_pw_check):
             w.setEnabled(on)
         if not on:
             self.pw_edit.clear()
             self.pw2_edit.clear()
         self._pw_state()
+
+    def _update_algo_state(self) -> None:
+        """加密算法可选性：zip 支持 AES-256/192/128；7z 规范固定 AES-256。"""
+        is_zip = self.fmt_combo.currentData() == 'zip'
+        self.aes_combo.setEnabled(self.enc_check.isChecked() and is_zip)
+        if not self.enc_check.isChecked():
+            self.aes_hint.setText('')
+        elif is_zip:
+            self.aes_hint.setText('')
+        else:
+            self.aes_hint.setText('7z 格式固定使用 AES-256（规范唯一选项）')
 
     def _toggle_show_pw(self, show: bool) -> None:
         mode = QLineEdit.EchoMode.Normal if show else QLineEdit.EchoMode.Password
@@ -458,12 +483,15 @@ class CompressPage(PageBase):
         pw = self.pw_edit.text() if self.enc_check.isChecked() else None
         split_mode = 'never' if self.nosplit_check.isChecked() else 'auto'
         fmt = self.fmt_combo.currentData() or 'zip'
+        aes_bits = self.aes_combo.currentData() or 256
         if len(self._items) == 1 and self._items[0].is_dir():
             return compress_folder(self._items[0], password=pw,
                                    split_mode=split_mode, fmt=fmt,
+                                   aes_bits=aes_bits,
                                    progress=progress, cancel=cancel)
         return compress_files(self._items, password=pw,
                               split_mode=split_mode, fmt=fmt,
+                              aes_bits=aes_bits,
                               progress=progress, cancel=cancel)
 
     def show_result(self, res) -> None:

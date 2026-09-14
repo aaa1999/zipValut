@@ -168,17 +168,20 @@ def _cleanup_files(paths: List[Path]) -> None:
 def _run_compress(dest_dir: Path, base_name: str,
                   files: list, dirs: list, total: int,
                   password: Optional[str], volume_size: Optional[int],
-                  split_mode: str, fmt: str,
+                  split_mode: str, fmt: str, aes_bits: int,
                   progress: Optional[ProgressFn],
                   cancel: Optional['threading.Event']) -> CompressionResult:
     """压缩内核：把给定的 (路径, 归档名) 条目写入 dest_dir 下的（分卷）压缩包。
 
     - fmt：'zip'（默认）或 '7z'；
+    - aes_bits：加密密钥强度 128/192/256（zip 生效；7z 规范固定 AES-256）；
     - split_mode='auto'：total > volume_size 时分卷；
     - split_mode='never'：始终输出单个文件（volume_size 被忽略）。
     """
     if password is not None and len(password) == 0:
         raise ArchiveError('密码不能为空')
+    if aes_bits not in (128, 192, 256):
+        raise ArchiveError('无效的加密强度：{}（可选 AES-128 / 192 / 256）'.format(aes_bits))
     if split_mode not in ('auto', 'never'):
         raise ArchiveError('无效的分卷模式：{}'.format(split_mode))
     if fmt not in ('zip', '7z'):
@@ -199,8 +202,9 @@ def _run_compress(dest_dir: Path, base_name: str,
     started = time.time()
     try:
         if fmt == 'zip':
-            _write_zip_entries(writer, files, dirs, password, progress, cancel)
+            _write_zip_entries(writer, files, dirs, password, aes_bits, progress, cancel)
         else:
+            # 7z 规范仅定义 AES-256，aes_bits 不适用
             _write_7z_entries(writer, files, dirs, password, progress, cancel)
 
         writer.close()
@@ -228,12 +232,13 @@ def _run_compress(dest_dir: Path, base_name: str,
         raise ArchiveError('压缩失败：{}'.format(e)) from e
 
 
-def _write_zip_entries(writer, files, dirs, password, progress, cancel) -> None:
+def _write_zip_entries(writer, files, dirs, password, aes_bits, progress, cancel) -> None:
     done = 0
     total = _total_size(files)
     kwargs = dict(compression=pyzipper.ZIP_DEFLATED, allowZip64=True)
     if password:
         kwargs['encryption'] = pyzipper.WZ_AES
+        kwargs['encryption_kwargs'] = {'nbits': aes_bits}
     with pyzipper.AESZipFile(writer, mode='w', **kwargs) as zf:
         if password:
             zf.setpassword(password.encode('utf-8'))
@@ -355,6 +360,7 @@ def compress_folder(src, password: Optional[str] = None,
                     volume_size: int = VOLUME_SIZE,
                     split_mode: str = 'auto',
                     fmt: str = 'zip',
+                    aes_bits: int = 256,
                     progress: Optional[ProgressFn] = None,
                     cancel: Optional['threading.Event'] = None) -> CompressionResult:
     """把文件夹 src 压缩到它的同级目录下（归档内以文件夹名为根）。
@@ -370,13 +376,15 @@ def compress_folder(src, password: Optional[str] = None,
         raise ArchiveError('不是有效的文件夹：{}'.format(src))
     files, dirs, total = scan_folder(src)
     return _run_compress(src.parent, src.name, files, dirs, total,
-                         password, volume_size, split_mode, fmt, progress, cancel)
+                         password, volume_size, split_mode, fmt, aes_bits,
+                         progress, cancel)
 
 
 def compress_files(paths, password: Optional[str] = None,
                    volume_size: int = VOLUME_SIZE,
                    split_mode: str = 'auto',
                    fmt: str = 'zip',
+                   aes_bits: int = 256,
                    progress: Optional[ProgressFn] = None,
                    cancel: Optional['threading.Event'] = None) -> CompressionResult:
     """把一个或多个文件压缩到它们的同级目录下（归档内为文件本身，无根目录）。
@@ -394,7 +402,8 @@ def compress_files(paths, password: Optional[str] = None,
     if len(items) == 1:
         f = items[0]
         return _run_compress(f.parent, f.stem, [(f, f.name)], [], total,
-                             password, volume_size, split_mode, fmt, progress, cancel)
+                             password, volume_size, split_mode, fmt, aes_bits,
+                             progress, cancel)
     names = [p.name for p in items]
     if len(set(names)) != len(names):
         raise ArchiveError('所选文件中存在同名文件，无法一并压缩')
@@ -407,7 +416,8 @@ def compress_files(paths, password: Optional[str] = None,
         except ValueError:
             dest_dir = items[0].parent
     return _run_compress(dest_dir, '归档', [(p, p.name) for p in items], [], total,
-                         password, volume_size, split_mode, fmt, progress, cancel)
+                         password, volume_size, split_mode, fmt, aes_bits,
+                         progress, cancel)
 
 
 def _write_dir_entry(zf: 'pyzipper.AESZipFile', zi) -> None:

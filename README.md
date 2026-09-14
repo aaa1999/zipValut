@@ -4,8 +4,9 @@
 
 - 选择一个**文件夹**、**单个文件**或**多个文件**，压缩为 **zip**（默认）或 **7z**，
   输出到它们的**同级目录**（单文件 `a.mp4` → `a.zip`；多文件 → `归档.zip`）；
-- 两种格式均支持 **AES-256 加密**（zip 用 WinZip AES 规范，7z 用 7z AES），
-  7-Zip / WinRAR / BetterZip 等第三方工具均可打开；
+- 两种格式均支持 **AES 对称加密**，算法可选：zip 支持 **AES-256（默认）/ AES-192 /
+  AES-128** 三档密钥强度；7z 规范固定 AES-256。第三方工具（7-Zip / WinRAR / BetterZip
+  等）均可打开加密包；
 - 内容总大小 **超过 40MB 自动分卷**（`name.zip.001`、`name.7z.001`…，每卷 ≤ 40MB）；
   也可勾选 **“不分卷”**（默认自动），始终输出单个文件；
 - 实时显示**压缩进度**（当前文件、百分比、速度），可随时取消（自动清理半成品）；
@@ -81,7 +82,7 @@ pyinstaller --noconfirm --clean --windowed --name ZipVault --icon docs/zipvault.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                       # 引擎测试（36 项，含 zip/7z/分卷开关/加密/文件压缩/取消/穿越防护）
+pytest                       # 引擎测试（41 项，含 zip/7z/分卷开关/加密/文件压缩/取消/穿越防护）
 python scripts/ui_smoke.py   # UI 离屏冒烟测试，输出截图到 docs/
 ```
 

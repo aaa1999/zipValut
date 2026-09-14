@@ -81,6 +81,34 @@ def test_mtime_preserved(workdir):
     assert abs(st.st_mtime - 1600000000) < 4
 
 
+# ---------------------------------------------------------------- 加密强度
+@pytest.mark.parametrize('bits', [128, 192, 256])
+def test_zip_aes_strength_roundtrip(workdir, bits):
+    blob = os.urandom(3000)
+    src = make_tree(workdir, {'a.bin': blob})
+    compress_folder(src, password='p', aes_bits=bits)
+    z = workdir / 'data.zip'
+    with pytest.raises(ArchiveError, match='密码'):
+        extract_archive(z)
+    shutil.rmtree(src)
+    tops = extract_archive(z, password='p')
+    assert (tops[0] / 'a.bin').read_bytes() == blob
+
+
+def test_invalid_aes_bits(workdir):
+    src = make_tree(workdir, {'a.txt': b'x'})
+    with pytest.raises(ArchiveError, match='加密强度'):
+        compress_folder(src, password='p', aes_bits=512)
+
+
+def test_7z_ignores_aes_bits(workdir):
+    src = make_tree(workdir, {'a.txt': b'x' * 100})
+    res = compress_folder(src, fmt='7z', password='p', aes_bits=128)  # 7z 固定 256
+    shutil.rmtree(src)
+    tops = extract_archive(res.volumes[0], password='p')
+    assert (tops[0] / 'a.txt').read_bytes() == b'x' * 100
+
+
 # ---------------------------------------------------------------- 7z 格式
 def test_7z_folder_roundtrip(workdir):
     src = make_tree(workdir, {'a.txt': '你好 7z'.encode('utf-8'), 'sub/b.bin': os.urandom(3000)})
