@@ -7,7 +7,7 @@ import time
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QRectF, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPixmap, QPainter
 from PySide6.QtWidgets import (
     QCheckBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -62,23 +62,28 @@ class Worker(QThread):
         self.succeeded.emit(result)
 
 
-def make_app_icon() -> QIcon:
-    """程序化绘制一个简洁的应用图标（蓝色圆角方块 + 白色 Z）。"""
-    pm = QPixmap(128, 128)
+def make_app_pixmap(size: int = 128) -> QPixmap:
+    """程序化绘制应用图标（蓝色圆角方块 + 白色 Z），可按任意尺寸渲染。"""
+    s = size / 128.0
+    pm = QPixmap(size, size)
     pm.fill(QColor(0, 0, 0, 0))
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setBrush(QColor('#2563eb'))
     p.setPen(QColor('#1d4ed8'))
-    p.drawRoundedRect(8, 8, 112, 112, 28, 28)
+    p.drawRoundedRect(QRectF(8 * s, 8 * s, 112 * s, 112 * s), 28 * s, 28 * s)
     font = QFont('Helvetica Neue')
     font.setBold(True)
-    font.setPixelSize(88)
+    font.setPixelSize(max(1, int(88 * s)))
     p.setFont(font)
     p.setPen(QColor('#ffffff'))
-    p.drawText(pm.rect(), 0x84, 'Z')  # AlignCenter
+    p.drawText(QRectF(0, 0, size, size), 0x84, 'Z')  # AlignCenter
     p.end()
-    return QIcon(pm)
+    return pm
+
+
+def make_app_icon(size: int = 128) -> QIcon:
+    return QIcon(make_app_pixmap(size))
 
 
 class PageBase(QWidget):
