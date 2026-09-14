@@ -248,6 +248,7 @@ class CompressPage(PageBase):
     def __init__(self, window: 'MainWindow'):
         self._items: list = []       # 待压缩对象：[文件夹] / [文件] / [多个文件]
         self._setting_text = False
+        self._last_scan = None       # (文件数, 总字节, items 快照)，切换分卷选项时免重扫
         self._scan_timer = None
         self._scan_gen = 0
         super().__init__(window)
@@ -263,8 +264,19 @@ class CompressPage(PageBase):
         return '开始压缩'
 
     def build_options(self) -> QWidget:
-        box = QGroupBox('加密（可选）')
-        lay = QVBoxLayout(box)
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+
+        split_box = QGroupBox('分卷')
+        sb_lay = QVBoxLayout(split_box)
+        self.nosplit_check = QCheckBox('不分卷（始终输出单个 zip，即使超过 40MB）')
+        self.nosplit_check.toggled.connect(self._on_nosplit_toggled)
+        sb_lay.addWidget(self.nosplit_check)
+
+        enc_box = QGroupBox('加密（可选）')
+        lay_e = QVBoxLayout(enc_box)
         self.enc_check = QCheckBox('使用密码保护（AES-256，WinZip 兼容）')
         self.enc_check.toggled.connect(self._on_enc_toggled)
         self.pw_edit = QLineEdit()
@@ -280,15 +292,18 @@ class CompressPage(PageBase):
         row1.addWidget(self.pw_edit)
         row1.addWidget(self.pw2_edit)
         row1.addWidget(self.show_pw_check)
-        lay.addWidget(self.enc_check)
-        lay.addLayout(row1)
-        lay.addWidget(self.pw_hint)
+        lay_e.addWidget(self.enc_check)
+        lay_e.addLayout(row1)
+        lay_e.addWidget(self.pw_hint)
         for w in (self.pw_edit, self.pw2_edit, self.show_pw_check):
             w.setEnabled(False)
         self.pw_edit.textChanged.connect(lambda: self._pw_state())
         self.pw2_edit.textChanged.connect(lambda: self._pw_state())
         self.show_pw_check.toggled.connect(self._toggle_show_pw)
-        return box
+
+        lay.addWidget(split_box)
+        lay.addWidget(enc_box)
+        return container
 
     def _on_enc_toggled(self, on: bool) -> None:
         for w in (self.pw_edit, self.pw2_edit, self.show_pw_check):
@@ -331,6 +346,7 @@ class CompressPage(PageBase):
     def _refresh_info(self) -> None:
         self._update_action_enabled()
         self._scan_gen += 1
+        self._last_scan = None
         self.info_label.setText('')
         if self._scan_timer is not None:
             self._scan_timer.stop()
@@ -345,6 +361,28 @@ class CompressPage(PageBase):
         p = Path(text).expanduser() if text else None
         self._items = [p] if p is not None and (p.is_dir() or p.is_file()) else []
         self._refresh_info()
+
+    def _on_nosplit_toggled(self, checked: bool) -> None:
+        # 不重新扫描，直接按缓存的大小信息刷新文案
+        if self._last_scan is not None:
+            self._render_scan_info(self._last_scan)
+
+    def _render_scan_info(self, scan: tuple) -> None:
+        n, total, items = scan
+        if self.nosplit_check.isChecked():
+            suffix = '，将输出单个 zip（不分卷）'
+        elif total > VOLUME_SIZE:
+            suffix = '，超过 40MB，将分卷压缩（每卷 ≤ 40MB）'
+        else:
+            suffix = '，将输出单个 zip'
+        size_txt = '{}{}'.format(human_size(total), suffix)
+        if len(items) == 1 and items[0].is_dir():
+            txt = '文件夹：共 {} 个文件 · {}'.format(n, size_txt)
+        elif len(items) == 1:
+            txt = '文件：{}（{}）'.format(items[0].name, size_txt)
+        else:
+            txt = '{} 个文件 · {}'.format(n, size_txt)
+        self.info_label.setText(txt)
 
     def _run_scan(self) -> None:
         from app.core.fsutil import scan_folder
@@ -361,16 +399,8 @@ class CompressPage(PageBase):
             if gen != self._scan_gen:
                 return
             n, total = stats
-            suffix = ('，超过 40MB，将分卷压缩（每卷 ≤ 40MB）'
-                      if total > VOLUME_SIZE else '，将输出单个 zip')
-            size_txt = '{}{}'.format(human_size(total), suffix)
-            if len(items) == 1 and items[0].is_dir():
-                txt = '文件夹：共 {} 个文件 · {}'.format(n, size_txt)
-            elif len(items) == 1:
-                txt = '文件：{}（{}）'.format(items[0].name, size_txt)
-            else:
-                txt = '{} 个文件 · {}'.format(n, size_txt)
-            self.info_label.setText(txt)
+            self._last_scan = (n, total, items)
+            self._render_scan_info(self._last_scan)
 
         def on_fail(err):
             if gen != self._scan_gen:
@@ -418,10 +448,13 @@ class CompressPage(PageBase):
 
     def start_job(self, progress, cancel):
         pw = self.pw_edit.text() if self.enc_check.isChecked() else None
+        split_mode = 'never' if self.nosplit_check.isChecked() else 'auto'
         if len(self._items) == 1 and self._items[0].is_dir():
             return compress_folder(self._items[0], password=pw,
+                                   split_mode=split_mode,
                                    progress=progress, cancel=cancel)
         return compress_files(self._items, password=pw,
+                              split_mode=split_mode,
                               progress=progress, cancel=cancel)
 
     def show_result(self, res) -> None:

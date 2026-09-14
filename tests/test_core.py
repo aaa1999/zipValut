@@ -81,6 +81,35 @@ def test_mtime_preserved(workdir):
     assert abs(st.st_mtime - 1600000000) < 4
 
 
+# ---------------------------------------------------------------- 分卷开关
+def test_no_split_folder_mode(workdir):
+    blob = os.urandom(45 * MB)
+    src = make_tree(workdir, {'b.bin': blob})
+    res = compress_folder(src, split_mode='never')
+    assert len(res.volumes) == 1
+    assert res.volumes[0].name == 'data.zip'
+    assert res.volumes[0].stat().st_size > VOLUME_SIZE   # 不分卷：单个大 zip
+    tops = extract_archive(res.volumes[0])
+    assert (tops[0] / 'b.bin').read_bytes() == blob
+
+
+def test_no_split_single_file_mode(workdir):
+    blob = os.urandom(45 * MB)
+    src = workdir / 'big.bin'
+    src.write_bytes(blob)
+    res = compress_files([src], split_mode='never')
+    assert res.volumes == [workdir / 'big.zip']
+    src.unlink()
+    tops = extract_archive(res.volumes[0])
+    assert tops[0].read_bytes() == blob
+
+
+def test_invalid_split_mode(workdir):
+    src = make_tree(workdir, {'a.txt': b'x'})
+    with pytest.raises(ArchiveError, match='分卷模式'):
+        compress_folder(src, split_mode='always')
+
+
 # ---------------------------------------------------------------- 文件压缩
 def test_compress_single_file(workdir):
     src = workdir / 'video.mp4'
