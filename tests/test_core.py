@@ -81,6 +81,103 @@ def test_mtime_preserved(workdir):
     assert abs(st.st_mtime - 1600000000) < 4
 
 
+# ---------------------------------------------------------------- 7z 格式
+def test_7z_folder_roundtrip(workdir):
+    src = make_tree(workdir, {'a.txt': '你好 7z'.encode('utf-8'), 'sub/b.bin': os.urandom(3000)})
+    (src / 'empty').mkdir()
+    os.utime(src / 'a.txt', (1600000000, 1600000000))
+    res = compress_folder(src, fmt='7z')
+    assert res.volumes == [workdir / 'data.7z']
+    info = inspect_archive(res.volumes[0])
+    assert info['fmt'] == '7z' and info['encrypted'] is False
+    tops = extract_archive(res.volumes[0])
+    out = tops[0]
+    assert (out / 'a.txt').read_text(encoding='utf-8') == '你好 7z'
+    assert (out / 'sub' / 'b.bin').stat().st_size == 3000
+    assert (out / 'empty').is_dir()
+    assert abs((out / 'a.txt').stat().st_mtime - 1600000000) < 4
+
+
+def test_7z_encrypted_roundtrip(workdir):
+    blob = os.urandom(10 * 1024)
+    src = make_tree(workdir, {'a.bin': blob})
+    compress_folder(src, fmt='7z', password='7z密码')
+    z = workdir / 'data.7z'
+    with pytest.raises(ArchiveError, match='密码'):
+        extract_archive(z)
+    with pytest.raises(ArchiveError, match='密码错误|密码'):
+        extract_archive(z, password='wrong')
+    # 删源再解压，还原原名
+    shutil.rmtree(src)
+    tops = extract_archive(z, password='7z密码')
+    assert (tops[0] / 'a.bin').read_bytes() == blob
+
+
+def test_7z_split_volumes(workdir):
+    blob = os.urandom(45 * MB)
+    src = make_tree(workdir, {'b.bin': blob})
+    res = compress_folder(src, fmt='7z')
+    assert [v.name for v in res.volumes] == ['data.7z.001', 'data.7z.002']
+    assert all(v.stat().st_size <= VOLUME_SIZE for v in res.volumes)
+    shutil.rmtree(src)
+    tops = extract_archive(res.volumes[-1])   # 选任一卷
+    assert (tops[0] / 'b.bin').read_bytes() == blob
+
+
+def test_7z_single_and_multi_files(workdir):
+    a = workdir / 'doc.pdf'
+    a.write_bytes(b'%PDF-x')
+    res = compress_files([a], fmt='7z')
+    assert res.volumes == [workdir / 'doc.7z']
+    a.unlink()
+    tops = extract_archive(res.volumes[0])
+    assert tops == [a] and a.read_bytes() == b'%PDF-x'
+
+    b = workdir / 'b.txt'
+    a.write_bytes(b'%PDF-x'); b.write_bytes(b'BB')
+    res2 = compress_files([a, b], fmt='7z')
+    assert res2.volumes == [workdir / '归档.7z']
+
+
+def test_7z_no_split_mode(workdir):
+    src = make_tree(workdir, {'b.bin': os.urandom(45 * MB)})
+    res = compress_folder(src, fmt='7z', split_mode='never')
+    assert len(res.volumes) == 1 and res.volumes[0].stat().st_size > VOLUME_SIZE
+
+
+def test_7z_extract_no_overwrite(workdir):
+    src = make_tree(workdir, {'a.txt': b'NEW'})
+    compress_folder(src, fmt='7z')
+    tops = extract_archive(workdir / 'data.7z')
+    assert tops[0].name == 'data 2'          # 源文件夹 data 还在，自动改名
+    assert (tops[0] / 'a.txt').read_bytes() == b'NEW'
+    assert (src / 'a.txt').read_bytes() == b'NEW'
+
+
+def test_rar_rejected(workdir):
+    f = workdir / 'old.rar'
+    f.write_bytes(b'Rar!\x1a\x07\x00abcd')
+    with pytest.raises(ArchiveError, match='RAR'):
+        extract_archive(f)
+    g = workdir / 'x.part1.rar'
+    g.write_bytes(b'Rar!')
+    with pytest.raises(ArchiveError, match='RAR'):
+        extract_archive(g)
+
+
+def test_7z_cancel_cleans_up(workdir):
+    src = make_tree(workdir, {'big.bin': os.urandom(45 * MB)})
+    cancel = threading.Event()
+
+    def prog(label, done, total):
+        if done > 5 * MB:
+            cancel.set()
+
+    with pytest.raises((Cancelled, ArchiveError)):
+        compress_folder(src, fmt='7z', progress=prog, cancel=cancel)
+    assert list(workdir.glob('data.7z*')) == []
+
+
 # ---------------------------------------------------------------- 分卷开关
 def test_no_split_folder_mode(workdir):
     blob = os.urandom(45 * MB)

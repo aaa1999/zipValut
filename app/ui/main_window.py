@@ -10,7 +10,7 @@ from pathlib import Path
 from PySide6.QtCore import QRectF, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPixmap, QPainter
 from PySide6.QtWidgets import (
-    QCheckBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+    QCheckBox, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QProgressBar, QPushButton,
     QTabWidget, QVBoxLayout, QWidget,
 )
@@ -269,6 +269,14 @@ class CompressPage(PageBase):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
+        fmt_row = QHBoxLayout()
+        fmt_row.addWidget(QLabel('压缩格式：'))
+        self.fmt_combo = QComboBox()
+        self.fmt_combo.addItem('zip（默认，兼容性最好）', 'zip')
+        self.fmt_combo.addItem('7z（压缩率更高）', '7z')
+        fmt_row.addWidget(self.fmt_combo, 1)
+        lay.addLayout(fmt_row)
+
         split_box = QGroupBox('分卷')
         sb_lay = QVBoxLayout(split_box)
         self.nosplit_check = QCheckBox('不分卷（始终输出单个 zip，即使超过 40MB）')
@@ -449,12 +457,13 @@ class CompressPage(PageBase):
     def start_job(self, progress, cancel):
         pw = self.pw_edit.text() if self.enc_check.isChecked() else None
         split_mode = 'never' if self.nosplit_check.isChecked() else 'auto'
+        fmt = self.fmt_combo.currentData() or 'zip'
         if len(self._items) == 1 and self._items[0].is_dir():
             return compress_folder(self._items[0], password=pw,
-                                   split_mode=split_mode,
+                                   split_mode=split_mode, fmt=fmt,
                                    progress=progress, cancel=cancel)
         return compress_files(self._items, password=pw,
-                              split_mode=split_mode,
+                              split_mode=split_mode, fmt=fmt,
                               progress=progress, cancel=cancel)
 
     def show_result(self, res) -> None:
@@ -486,7 +495,7 @@ class ExtractPage(PageBase):
         self._inspect_timer.timeout.connect(self._run_inspect)
 
     def path_placeholder(self) -> str:
-        return '选择 zip 或分卷中的第一卷（data.zip.001）…'
+        return '选择 zip / 7z 或分卷中的第一卷（如 data.zip.001）…'
 
     def action_title(self) -> str:
         return '开始解压'
@@ -512,7 +521,7 @@ class ExtractPage(PageBase):
         f, _ = QFileDialog.getOpenFileName(
             self, '选择压缩包',
             os.path.expanduser('~'),
-            'Zip 压缩包 (*.zip *.001 *.002 *.003 *.004 *.005 *.006 *.007 *.008 *.009);;所有文件 (*)')
+            '压缩包 (*.zip *.7z *.001 *.002 *.003 *.004 *.005 *.006 *.007 *.008 *.009);;所有文件 (*)')
         if f:
             self.path_edit.setText(f)
 
@@ -537,11 +546,11 @@ class ExtractPage(PageBase):
             if gen != self._inspect_gen:
                 return
             vol_txt = ('{} 个分卷'.format(len(info['volumes']))
-                       if len(info['volumes']) > 1 else '单个 zip')
+                       if len(info['volumes']) > 1 else '单个文件')
             enc_txt = '🔒 已加密，需要密码' if info['encrypted'] else '未加密'
             self.info_label.setText(
-                '{} · {} · {} 个文件 · 解压后约 {}'.format(
-                    vol_txt, enc_txt, info['file_count'],
+                '{}（{}） · {} · {} 个文件 · 解压后约 {}'.format(
+                    info.get('fmt', 'zip'), vol_txt, enc_txt, info['file_count'],
                     human_size(info['uncompressed'])))
 
         def on_fail(err):
@@ -558,7 +567,7 @@ class ExtractPage(PageBase):
     def validate(self):
         p = Path(self.path_edit.text()).expanduser()
         if not p.is_file():
-            return False, '请先选择一个有效的压缩包（zip 或 .zip.001 分卷）。'
+            return False, '请先选择一个有效的压缩包（zip / 7z 或其分卷）。'
         return True, ''
 
     def start_job(self, progress, cancel):
@@ -596,7 +605,7 @@ class MainWindow(QMainWindow):
         hlay.setContentsMargins(24, 18, 24, 14)
         title = QLabel(APP_NAME)
         title.setObjectName('appTitle')
-        subtitle = QLabel('文件夹 / 文件 zip 压缩 · AES-256 加密（可选） · 超过 40MB 自动分卷')
+        subtitle = QLabel('文件夹 / 文件 zip · 7z 压缩 · AES-256 加密（可选） · 超过 40MB 自动分卷')
         subtitle.setObjectName('appSubtitle')
         hlay.addWidget(title)
         hlay.addWidget(subtitle)

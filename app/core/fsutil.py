@@ -25,10 +25,12 @@ def unique_sibling(path: Path) -> Path:
     raise ArchiveError('目标目录下同名文件过多，无法生成不重复的文件名')
 
 
-def scan_folder(folder: Path) -> Tuple[List[Tuple[Path, str]], List[str], int]:
-    """遍历文件夹，返回 (文件列表, 目录归档名列表, 总字节数)。
+def scan_folder(folder: Path) -> Tuple[List[Tuple[Path, str]], List[Tuple[Path, str]], int]:
+    """遍历文件夹，返回 (文件列表, 目录列表, 总字节数)。
 
-    - 归档内相对名以文件夹自身名字为根，保证解压后还原出同名文件夹；
+    文件/目录列表元素为 (真实路径, 归档内相对名)；归档内相对名以文件夹
+    自身名字为根，保证解压后还原出同名文件夹。
+
     - 目录按名称排序，保证归档条目顺序稳定；
     - 不跟随符号链接目录；符号链接指向普通文件时按目标文件内容收录，
       悬空/指向目录的符号链接跳过。
@@ -36,14 +38,14 @@ def scan_folder(folder: Path) -> Tuple[List[Tuple[Path, str]], List[str], int]:
     folder = Path(folder)
     root = folder.name
     files: List[Tuple[Path, str]] = []
-    dirs: List[str] = []
+    dirs: List[Tuple[Path, str]] = []
     total = 0
     for cur, dnames, fnames in os.walk(folder, followlinks=False):
         dnames.sort()
         fnames.sort()
         rel = os.path.relpath(cur, folder)
         arc_dir = root if rel == '.' else root + '/' + rel.replace(os.sep, '/')
-        dirs.append(arc_dir)
+        dirs.append((Path(cur), arc_dir))
         for fn in fnames:
             fp = Path(cur) / fn
             try:
