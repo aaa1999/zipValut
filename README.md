@@ -1,0 +1,93 @@
+# ZipVault — 跨平台文件夹压缩 / 解压工具
+
+带图形界面的跨平台（macOS / Windows）文件夹压缩工具：
+
+- 选择一个文件夹，压缩为 **zip**（deflate），输出到该文件夹的**同级目录**；
+- **可选 AES-256 加密**（WinZip AES 规范，7-Zip / WinRAR / BetterZip 可直接打开）；
+- 文件夹总大小 **超过 40MB 自动分卷**（`name.zip.001`、`name.zip.002`…，每卷 ≤ 40MB）；
+- 实时显示**压缩进度**（当前文件、百分比、速度），可随时取消（自动清理半成品）；
+- **解压**：选择单个 zip 或分卷中的任意一卷（推荐第一卷 `name.zip.001`），加密包输入密码，
+  解压到压缩包同级目录；与已有内容重名时自动改名（`name 2`），**绝不覆盖任何已有数据**；
+- 防路径穿越（zip-slip）、拒绝异常巨大的解压总量，目录结构/空目录/修改时间完整保留。
+
+界面预览：
+
+![压缩页](docs/screenshot.png)
+
+## 运行
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python main.py
+```
+
+要求 Python 3.9+（开发环境为 Python 3.14 / PySide6 6.11 / pyzipper 0.4）。
+
+## 使用说明
+
+**压缩**：选择文件夹 →（可选）勾选“使用密码保护”并输入两次密码 → 开始压缩。
+
+- ≤ 40MB：输出单个 `name.zip`；
+- \> 40MB：输出 `name.zip.001`、`name.zip.002`…；
+- 特殊情况：若文件夹超过 40MB 但压缩后总体积不超过 40MB（内容高度可压缩），
+  仍会收敛为单个 `name.zip`。
+
+**解压**：选择 `name.zip` 或 `name.zip.001`（选任一分卷都会自动定位整个分卷组）→
+加密包输入密码 → 开始解压。结果释放到压缩包所在目录，压缩时以文件夹名为根，
+解压后得到同名文件夹。
+
+## 分卷格式说明（第三方兼容）
+
+分卷按字节顺序拼接即为一个**标准 zip**：
+
+```bash
+cat name.zip.* > full.zip   # macOS / Linux
+copy /b name.zip.001+name.zip.002 full.zip   # Windows
+```
+
+7-Zip / WinRAR 可直接打开 `.zip.001` 分卷；加密分卷同样兼容（AES-256）。
+注意：本工具不生成其他工具的 `.z01` 标准分卷格式，也暂不支持解压该格式
+（会给出明确提示）。
+
+## 打包发布（PyInstaller）
+
+在各自平台上执行：
+
+```bash
+pip install pyinstaller
+# macOS
+pyinstaller --windowed --name ZipVault main.py
+# Windows
+pyinstaller --windowed --name ZipVault --icon docs/screenshot.png main.py
+```
+
+产物在 `dist/`。
+
+## 开发
+
+```bash
+pip install -r requirements-dev.txt
+pytest                       # 引擎测试（20 项，含分卷/加密/取消/穿越防护）
+python scripts/ui_smoke.py   # UI 离屏冒烟测试，输出截图到 docs/
+```
+
+目录结构：
+
+```
+main.py                  启动入口
+app/core/archiver.py     压缩引擎（AES、分卷写入器、进度/取消）
+app/core/extractor.py    解压引擎（分卷识别、密码、重名改名、清理回滚）
+app/core/fsutil.py       目录扫描、唯一命名
+app/core/errors.py       异常与回调类型
+app/ui/main_window.py    PySide6 界面（压缩/解压双标签页、后台线程）
+tests/test_core.py       引擎测试
+```
+
+## 已知限制
+
+- 仅支持 zip 格式（默认即 zip，后续可扩展 7z 等）；
+- 不支持解压其他工具生成的 `.z01` 标准分卷；
+- 符号链接按其目标文件内容收录，悬空/指向目录的链接会被跳过；
+- Windows 超长路径（> 260 字符）未做特殊处理。
