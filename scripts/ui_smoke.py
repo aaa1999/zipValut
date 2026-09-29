@@ -36,7 +36,15 @@ def main() -> int:
             out2 = out.with_name(out.stem + '-extract' + out.suffix)
             win.grab().save(str(out2))
             results.append(out2.exists())
-            app.quit()
+            # 最后切到找回密码页截一张
+            win.tabs.setCurrentIndex(2)
+            def grab3():
+                out3 = out.with_name(out.stem + '-crack' + out.suffix)
+                win.grab().save(str(out3))
+                results.append(out3.exists())
+                app.quit()
+            QTimer.singleShot(400, grab3)
+
         from PySide6.QtCore import QTimer
         QTimer.singleShot(400, grab2)
 

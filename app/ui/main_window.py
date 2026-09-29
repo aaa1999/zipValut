@@ -8,14 +8,18 @@ import traceback
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPixmap, QPainter
+from PySide6.QtGui import QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSpinBox,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
 from app.core.archiver import VOLUME_SIZE, compress_files, compress_folder
+from app.core.cracker import (
+    DIGITS, LOWERCASE, SPACE, SYMBOLS, UPPERCASE, crack_archive, normalize_charset,
+    total_candidates,
+)
 from app.core.errors import ArchiveError, Cancelled
 from app.core.extractor import extract_archive, inspect_archive
 from app.core.fsutil import human_size
@@ -195,7 +199,8 @@ class PageBase(QWidget):
         self.worker.progress.connect(self.on_progress)
         self.worker.succeeded.connect(self.on_success)
         self.worker.failed.connect(self.on_fail)
-        self.worker.cancelled.connect(lambda: self.on_fail('已取消，临时文件已清理。', cancelled=True))
+        self.worker.cancelled.connect(
+            lambda: self.on_fail(self.cancel_message(), cancelled=True))
         self.set_running(True)
         self.worker.start()
 
@@ -235,6 +240,9 @@ class PageBase(QWidget):
 
     def show_result(self, result) -> None:
         raise NotImplementedError
+
+    def cancel_message(self) -> str:
+        return '已取消，临时文件已清理。'
 
     def on_open_folder(self) -> None:
         if self._reveal_dir is not None:
@@ -615,6 +623,281 @@ class ExtractPage(PageBase):
         self.open_btn.show()
 
 
+class CrackPage(PageBase):
+    """找回密码页：对加密的 zip / 7z 按指定位数与字符集暴力枚举密码。
+
+    仅适用于找回自己遗忘密码的压缩包。
+    """
+    MAX_LEN_LIMIT = 16
+
+    def __init__(self, window: 'MainWindow'):
+        self._inspect_gen = 0
+        self._fmt = ''
+        self._found_password = ''
+        super().__init__(window)
+        self.copy_btn = QPushButton('复制密码')
+        self.copy_btn.setObjectName('secondaryBtn')
+        self.copy_btn.clicked.connect(self._copy_password)
+        self.copy_btn.hide()
+        lay = self.layout()
+        lay.insertWidget(lay.indexOf(self.open_btn), self.copy_btn)
+        self._inspect_timer = QTimer(self)
+        self._inspect_timer.setSingleShot(True)
+        self._inspect_timer.setInterval(300)
+        self._inspect_timer.timeout.connect(self._run_inspect)
+
+    def path_placeholder(self) -> str:
+        return '选择加密的 zip / 7z 压缩包（或分卷中的第一卷）…'
+
+    def action_title(self) -> str:
+        return '开始破解'
+
+    def build_options(self) -> QWidget:
+        box = QGroupBox('破解选项（仅用于找回自己遗忘的密码）')
+        lay = QVBoxLayout(box)
+        lay.setSpacing(10)
+
+        cs_row = QHBoxLayout()
+        self.digits_check = QCheckBox('数字 0-9')
+        self.digits_check.setChecked(True)
+        self.lower_check = QCheckBox('小写字母 a-z')
+        self.upper_check = QCheckBox('大写字母 A-Z')
+        self.symbols_check = QCheckBox('符号')
+        self.space_check = QCheckBox('空格')
+        cs_row.addWidget(self.digits_check)
+        cs_row.addWidget(self.lower_check)
+        cs_row.addWidget(self.upper_check)
+        cs_row.addWidget(self.symbols_check)
+        cs_row.addWidget(self.space_check)
+        cs_row.addStretch(1)
+        lay.addLayout(cs_row)
+
+        custom_row = QHBoxLayout()
+        custom_row.addWidget(QLabel('其他字符（可选）：'))
+        self.custom_edit = QLineEdit()
+        self.custom_edit.setPlaceholderText('额外加入候选的字符，如 abc你好123')
+        custom_row.addWidget(self.custom_edit, 1)
+        self.all_btn = QPushButton('全选字符')
+        self.all_btn.setObjectName('secondaryBtn')
+        self.all_btn.setToolTip('勾选全部分组：数字 + 小写 + 大写 + 符号 + 空格\n（共 95 个可打印 ASCII 字符，区分大小写）')
+        self.all_btn.clicked.connect(self._select_all_charsets)
+        custom_row.addWidget(self.all_btn)
+        lay.addLayout(custom_row)
+
+        len_row = QHBoxLayout()
+        len_row.addWidget(QLabel('密码位数：'))
+        self.min_spin = QSpinBox()
+        self.min_spin.setRange(1, self.MAX_LEN_LIMIT)
+        self.min_spin.setValue(4)
+        len_row.addWidget(self.min_spin)
+        len_row.addWidget(QLabel('至'))
+        self.max_spin = QSpinBox()
+        self.max_spin.setRange(1, self.MAX_LEN_LIMIT)
+        self.max_spin.setValue(6)
+        len_row.addWidget(self.max_spin)
+        len_row.addWidget(QLabel('位'))
+        len_row.addStretch(1)
+        lay.addLayout(len_row)
+
+        self.space_label = QLabel('')
+        self.space_label.setObjectName('infoLabel')
+        self.space_label.setWordWrap(True)
+        lay.addWidget(self.space_label)
+
+        for w in (self.digits_check, self.lower_check, self.upper_check,
+                  self.symbols_check, self.space_check):
+            w.toggled.connect(self._update_space_label)
+        self.custom_edit.textChanged.connect(self._update_space_label)
+        self.min_spin.valueChanged.connect(self._on_min_changed)
+        self.max_spin.valueChanged.connect(self._on_max_changed)
+        self._update_space_label()
+        return box
+
+    def _on_min_changed(self, val: int) -> None:
+        if val > self.max_spin.value():
+            self.max_spin.setValue(val)
+
+    def _on_max_changed(self, val: int) -> None:
+        if val < self.min_spin.value():
+            self.min_spin.setValue(val)
+
+    def _collect_charset(self) -> str:
+        parts = []
+        if self.digits_check.isChecked():
+            parts.append(DIGITS)
+        if self.lower_check.isChecked():
+            parts.append(LOWERCASE)
+        if self.upper_check.isChecked():
+            parts.append(UPPERCASE)
+        if self.symbols_check.isChecked():
+            parts.append(SYMBOLS)
+        if self.space_check.isChecked():
+            parts.append(SPACE)
+        parts.append(self.custom_edit.text())
+        return normalize_charset(*parts)
+
+    def _select_all_charsets(self) -> None:
+        for w in (self.digits_check, self.lower_check, self.upper_check,
+                  self.symbols_check, self.space_check):
+            w.setChecked(True)
+
+    def _group_names(self) -> list:
+        names = []
+        if self.digits_check.isChecked():
+            names.append('数字')
+        if self.lower_check.isChecked():
+            names.append('小写')
+        if self.upper_check.isChecked():
+            names.append('大写')
+        if self.symbols_check.isChecked():
+            names.append('符号')
+        if self.space_check.isChecked():
+            names.append('空格')
+        if self.custom_edit.text():
+            names.append('自定义')
+        return names
+
+    def _update_space_label(self) -> None:
+        charset = self._collect_charset()
+        lo, hi = self.min_spin.value(), self.max_spin.value()
+        if not charset:
+            self.space_label.setText('请至少选择一种字符（或输入其他字符）。')
+        else:
+            groups = '+'.join(self._group_names()) or '仅自定义'
+            total = total_candidates(len(charset), lo, hi)
+            txt = ('当前设置：{}（{} 种字符，区分大小写）· {}-{} 位 · '
+                   '组合总数约 {:,} 个').format(groups, len(charset), lo, hi, total)
+            if total > 100_000_000:
+                txt += '\n⚠ 搜索空间巨大，按暴力枚举可能耗时数小时以上，建议缩小范围。'
+            self.space_label.setText(txt)
+        if hasattr(self, 'action_btn'):  # build_options 阶段按钮尚未创建
+            self._update_action_enabled()
+
+    # -- 压缩包信息 ----------------------------------------------------
+    def on_browse(self) -> None:
+        f, _ = QFileDialog.getOpenFileName(
+            self, '选择加密的压缩包',
+            os.path.expanduser('~'),
+            '压缩包 (*.zip *.7z *.001 *.002 *.003 *.004 *.005 *.006 *.007 *.008 *.009);;所有文件 (*)')
+        if f:
+            self.path_edit.setText(f)
+
+    def on_path_changed(self) -> None:
+        self._update_action_enabled()
+        self._inspect_gen += 1
+        self._fmt = ''
+        self.info_label.setText('')
+        if self._inspect_timer is not None:
+            self._inspect_timer.stop()
+            if Path(self.path_edit.text()).is_file():
+                self.info_label.setText('正在读取压缩包信息…')
+                self._inspect_timer.start()
+
+    def _run_inspect(self) -> None:
+        gen = self._inspect_gen
+        path = Path(self.path_edit.text()).expanduser()
+
+        def job(progress=None, cancel=None):
+            return inspect_archive(path)
+
+        def on_ok(info):
+            if gen != self._inspect_gen:
+                return
+            self._fmt = info.get('fmt', '')
+            if not info['encrypted']:
+                self.info_label.setText('⚠ 该压缩包未加密，无需破解。')
+                return
+            vol_txt = ('{} 个分卷'.format(len(info['volumes']))
+                       if len(info['volumes']) > 1 else '单个文件')
+            self.info_label.setText('🔒 {}（{}）已加密'.format(self._fmt, vol_txt))
+            self._update_space_label()
+
+        def on_fail(err):
+            if gen != self._inspect_gen:
+                return
+            self.info_label.setText('⚠ {}'.format(err))
+
+        w = Worker(job, self)
+        w.succeeded.connect(on_ok)
+        w.failed.connect(on_fail)
+        w.start()
+        self._inspect_worker = w  # 防止被 GC
+
+    # -- 任务 ------------------------------------------------------------
+    def validate(self):
+        p = Path(self.path_edit.text()).expanduser()
+        if not p.is_file():
+            return False, '请先选择一个有效的压缩包（zip / 7z 或其分卷）。'
+        if not self._collect_charset():
+            return False, '请至少选择一种字符，或输入其他字符。'
+        if self.min_spin.value() > self.max_spin.value():
+            return False, '密码最长位数不能小于最短位数。'
+        return True, ''
+
+    def start_job(self, progress, cancel):
+        path = Path(self.path_edit.text()).expanduser()
+        return crack_archive(path, charset=self._collect_charset(),
+                             min_len=self.min_spin.value(),
+                             max_len=self.max_spin.value(),
+                             progress=progress, cancel=cancel)
+
+    def cancel_message(self) -> str:
+        return '已取消。'
+
+    def on_action(self) -> None:
+        self.copy_btn.hide()
+        super().on_action()
+
+    def on_fail(self, message: str, cancelled: bool = False) -> None:
+        self.copy_btn.hide()
+        super().on_fail(message, cancelled=cancelled)
+
+    def _copy_password(self) -> None:
+        if not self._found_password:
+            return
+        QApplication.clipboard().setText(self._found_password)
+        self.copy_btn.setText('✓ 已复制')
+        QTimer.singleShot(1500, lambda: self.copy_btn.setText('复制密码'))
+
+    def on_progress(self, label: str, done: int, total: int) -> None:
+        # 重写父类的字节口径：这里 done/total 是组合个数
+        self.progress_bar.setRange(0, 1000)
+        pct = done * 100.0 / total if total else 0.0
+        self.progress_bar.setValue(min(1000, int(pct * 10)))
+        now = time.monotonic()
+        if now > self._speed_t0 + 0.5:
+            speed = (done - self._speed_done0) / (now - self._speed_t0)
+            self._speed_t0, self._speed_done0 = now, done
+            speed_txt = '{:,.0f} 个/秒'.format(speed)
+        else:
+            speed_txt = ''
+        extra = ' · {}'.format(speed_txt) if speed_txt else ''
+        self.status_label.setText(
+            '已尝试 {:,} / {:,} 个组合（{:.2f}%{}）\n当前：{}'.format(
+                done, total, pct, extra, label))
+
+    def show_result(self, res) -> None:
+        self._reveal_dir = None
+        self.open_btn.hide()
+        self._found_password = res.password or ''
+        if res.password is None:
+            self.copy_btn.hide()
+            self.result_label.setText(
+                '未找到匹配的密码：已尝试 {:,} / {:,} 个组合，用时 {:.1f}s。<br>'
+                '可扩大字符集或位数范围后重试。'.format(res.tried, res.total, res.elapsed))
+            self.result_label.setObjectName('infoLabel')
+        else:
+            self.result_label.setText(
+                '<b>破解成功</b>！密码是 <b>{}</b><br>'
+                '（第 {:,} 个候选命中，共尝试 {:,} / {:,} 个组合，用时 {:.1f}s）'.format(
+                    res.password, res.tried, res.tried, res.total, res.elapsed))
+            self.result_label.setObjectName('okLabel')
+            self.copy_btn.show()
+        self.result_label.style().unpolish(self.result_label)
+        self.result_label.style().polish(self.result_label)
+        self.result_label.show()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -633,7 +916,7 @@ class MainWindow(QMainWindow):
         hlay.setContentsMargins(24, 18, 24, 14)
         title = QLabel(APP_NAME)
         title.setObjectName('appTitle')
-        subtitle = QLabel('文件夹 / 文件 zip · 7z 压缩 · AES-256 加密（可选） · 超过 40MB 自动分卷')
+        subtitle = QLabel('zip · 7z 压缩解压 · AES 加密 · 自动分卷 · 忘记密码可暴力找回')
         subtitle.setObjectName('appSubtitle')
         hlay.addWidget(title)
         hlay.addWidget(subtitle)
@@ -642,15 +925,17 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.compress_page = CompressPage(self)
         self.extract_page = ExtractPage(self)
+        self.crack_page = CrackPage(self)
         self.tabs.addTab(self.compress_page, '压缩')
         self.tabs.addTab(self.extract_page, '解压')
+        self.tabs.addTab(self.crack_page, '找回密码')
         outer.addWidget(self.tabs, 1)
         self.setCentralWidget(central)
         self.statusBar().showMessage('就绪')
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        busy = (self.compress_page.worker is not None and self.compress_page.worker.isRunning()) or \
-               (self.extract_page.worker is not None and self.extract_page.worker.isRunning())
+        pages = (self.compress_page, self.extract_page, self.crack_page)
+        busy = any(p.worker is not None and p.worker.isRunning() for p in pages)
         if busy:
             ret = QMessageBox.question(
                 self, APP_NAME,
@@ -660,15 +945,14 @@ class MainWindow(QMainWindow):
             if ret != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            if self.compress_page.worker is not None:
-                self.compress_page.worker.cancel()
-            if self.extract_page.worker is not None:
-                self.extract_page.worker.cancel()
+            for p in pages:
+                if p.worker is not None:
+                    p.worker.cancel()
             # 给线程一点时间走清理逻辑
             deadline = time.time() + 3
-            for w in (self.compress_page.worker, self.extract_page.worker):
-                if w is not None:
-                    while w.isRunning() and time.time() < deadline:
+            for p in pages:
+                if p.worker is not None:
+                    while p.worker.isRunning() and time.time() < deadline:
                         QThread.msleep(20)
         event.accept()
 
