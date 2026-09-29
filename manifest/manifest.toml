@@ -1,0 +1,49 @@
+# ZipVault 工具仓 manifest —— 唯一身份声明，hub 侧注册表由此生成，禁止手抄第二份
+[tool]
+id = "zipvault"                 # 全局唯一，发布后不可变
+name = "ZipVault"
+version = "0.1.0"
+tier = "crate"                  # crate | process | launcher
+engine = "zipvault"             # crates/<name>，须导出 dispatch(op, args, ctx)
+page = "packages/feature-zipvault"
+platform = ["macos", "windows", "linux"]
+protocol = 1
+
+[ui]
+hotkey = ""                     # 桌面专属；空 = 不绑定
+
+[[ops]]
+name = "inspect"
+[[ops]]
+name = "compress"
+[[ops]]
+name = "extract"
+[[ops]]
+name = "crack"
+
+# 配置 schema：hub 统一渲染表单，按 app-id 隔离存储
+[[config.fields]]
+key = "default_format"
+type = "enum"
+options = ["zip", "7z"]
+default = "zip"
+label = "默认压缩格式"
+
+[[config.fields]]
+key = "aes_bits"
+type = "enum"
+options = ["128", "192", "256"]
+default = "256"
+label = "zip 加密强度"
+
+[[config.fields]]
+key = "volume_mb"
+type = "number"
+default = 40
+label = "分卷大小（MB）"
+
+[[config.fields]]
+key = "split_never"
+type = "bool"
+default = false
+label = "始终不分卷"
