@@ -40,7 +40,7 @@ pub struct CompressionResult {
 }
 
 /// 压缩入口（文件夹或文件列表），输出到同级目录。
-/// 规则与 Python 版一致：单文件 a.mp4 -> a.zip；多文件 -> 归档.zip；文件夹 -> 文件夹名.zip。
+/// 规则：单文件 a.mp4 -> a.zip；多文件 -> 归档.zip；文件夹 -> 文件夹名.zip。
 #[allow(clippy::too_many_arguments)]
 pub fn compress(
     targets: &[PathBuf],
